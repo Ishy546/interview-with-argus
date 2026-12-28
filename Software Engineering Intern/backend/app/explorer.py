@@ -24,6 +24,20 @@ def _compute_delta(candidate: PlanMetrics, base: PlanMetrics) -> ComparisonDelta
     )
 
 
+def _evaluate_option(
+    base_plan: HouseholdPlan,
+    option: WhatIfOption,
+    return_paths: list[ReturnPath],
+    base_metrics: PlanMetrics,
+) -> WhatIfResult:
+    metrics = evaluate_plan(base_plan, return_paths, option=option)
+    return WhatIfResult(
+        option=option,
+        metrics=metrics,
+        delta_vs_base=_compute_delta(metrics, base_metrics),
+    )
+
+
 def compare_what_if(
     base_plan: HouseholdPlan,
     option: WhatIfOption,
@@ -31,13 +45,7 @@ def compare_what_if(
 ) -> tuple[PlanMetrics, WhatIfResult]:
     """Evaluate a single what-if option relative to the household's base plan."""
     base_metrics = evaluate_plan(base_plan, return_paths)
-    candidate_metrics = evaluate_plan(base_plan, return_paths, option=option)
-    result = WhatIfResult(
-        option=option,
-        metrics=candidate_metrics,
-        delta_vs_base=_compute_delta(candidate_metrics, base_metrics),
-    )
-    return base_metrics, result
+    return base_metrics, _evaluate_option(base_plan, option, return_paths, base_metrics)
 
 
 def rank_results(results: list[WhatIfResult]) -> list[WhatIfResult]:
@@ -62,14 +70,11 @@ def explore_what_ifs(
 ) -> ExploreResponse:
     """Evaluate and rank a catalog of what-if adjustments against the base plan."""
     started = started_at if started_at is not None else time.perf_counter()
-    results: list[WhatIfResult] = []
-    base_metrics: PlanMetrics | None = None
-    for option in options:
-        base_metrics, result = compare_what_if(base_plan, option, return_paths)
-        results.append(result)
-
-    if base_metrics is None:
-        base_metrics = evaluate_plan(base_plan, return_paths)
+    # The base plan is the same for every option, so evaluate it only once.
+    base_metrics = evaluate_plan(base_plan, return_paths)
+    results = [
+        _evaluate_option(base_plan, option, return_paths, base_metrics) for option in options
+    ]
 
     ranked = rank_results(results)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
