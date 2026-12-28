@@ -11,8 +11,8 @@ from app.models import (
     WhatIfOption,
     WhatIfResult,
 )
-from app.scenarios import ReturnPath
-from app.simulator import evaluate_plan
+from app.scenarios import ReturnPaths
+from app.simulator import evaluate_plans
 
 
 def _compute_delta(candidate: PlanMetrics, base: PlanMetrics) -> ComparisonDelta:
@@ -24,28 +24,32 @@ def _compute_delta(candidate: PlanMetrics, base: PlanMetrics) -> ComparisonDelta
     )
 
 
-def _evaluate_option(
+def _evaluate_against_base(
     base_plan: HouseholdPlan,
-    option: WhatIfOption,
-    return_paths: list[ReturnPath],
-    base_metrics: PlanMetrics,
-) -> WhatIfResult:
-    metrics = evaluate_plan(base_plan, return_paths, option=option)
-    return WhatIfResult(
-        option=option,
-        metrics=metrics,
-        delta_vs_base=_compute_delta(metrics, base_metrics),
-    )
+    options: list[WhatIfOption],
+    return_paths: ReturnPaths,
+) -> tuple[PlanMetrics, list[WhatIfResult]]:
+    # The base plan is the same for every option, so evaluate it only once.
+    base_metrics, *option_metrics = evaluate_plans(base_plan, return_paths, [None, *options])
+    results = [
+        WhatIfResult(
+            option=option,
+            metrics=metrics,
+            delta_vs_base=_compute_delta(metrics, base_metrics),
+        )
+        for option, metrics in zip(options, option_metrics, strict=True)
+    ]
+    return base_metrics, results
 
 
 def compare_what_if(
     base_plan: HouseholdPlan,
     option: WhatIfOption,
-    return_paths: list[ReturnPath],
+    return_paths: ReturnPaths,
 ) -> tuple[PlanMetrics, WhatIfResult]:
     """Evaluate a single what-if option relative to the household's base plan."""
-    base_metrics = evaluate_plan(base_plan, return_paths)
-    return base_metrics, _evaluate_option(base_plan, option, return_paths, base_metrics)
+    base_metrics, results = _evaluate_against_base(base_plan, [option], return_paths)
+    return base_metrics, results[0]
 
 
 def rank_results(results: list[WhatIfResult]) -> list[WhatIfResult]:
@@ -65,16 +69,12 @@ def rank_results(results: list[WhatIfResult]) -> list[WhatIfResult]:
 def explore_what_ifs(
     base_plan: HouseholdPlan,
     options: list[WhatIfOption],
-    return_paths: list[ReturnPath],
+    return_paths: ReturnPaths,
     started_at: float | None = None,
 ) -> ExploreResponse:
     """Evaluate and rank a catalog of what-if adjustments against the base plan."""
     started = started_at if started_at is not None else time.perf_counter()
-    # The base plan is the same for every option, so evaluate it only once.
-    base_metrics = evaluate_plan(base_plan, return_paths)
-    results = [
-        _evaluate_option(base_plan, option, return_paths, base_metrics) for option in options
-    ]
+    base_metrics, results = _evaluate_against_base(base_plan, options, return_paths)
 
     ranked = rank_results(results)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -90,7 +90,7 @@ def explore_what_ifs(
 def preview_what_if(
     base_plan: HouseholdPlan,
     option: WhatIfOption,
-    return_paths: list[ReturnPath],
+    return_paths: ReturnPaths,
     started_at: float | None = None,
 ) -> PreviewResponse:
     """Evaluate one what-if option against the base plan."""
