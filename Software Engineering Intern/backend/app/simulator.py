@@ -1,18 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import numpy as np
 
 from app.models import HouseholdPlan, PlanMetrics, WhatIfOption, YearRule
-from app.scenarios import ReturnPaths
-
-# Schedule-by-path cells simulated together. Small enough for the working arrays to stay in
-# CPU cache, large enough to spread out NumPy's per-call overhead.
-_BATCH_CELLS = 16_000
-
-# In the order balances are stored: cash, bonds, equities.
-_TARGET_FIELDS = ("target_cash", "target_bond", "target_equity")
+from app.scenarios import ReturnPath
 
 
 def build_schedule(plan: HouseholdPlan, option: WhatIfOption | None = None) -> list[YearRule]:
@@ -65,114 +56,94 @@ def build_schedule(plan: HouseholdPlan, option: WhatIfOption | None = None) -> l
     return rules
 
 
-def _simulate(
+def simulate_path(
     plan: HouseholdPlan,
-    schedules: list[list[YearRule]],
-    growth: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Simulate several schedules over every return path, one year at a time.
+    schedule: list[YearRule],
+    path: ReturnPath,
+) -> tuple[float, float, bool]:
+    """Simulate one return path over the full horizon.
 
-    ``growth`` has shape (years, assets, paths). Returns ending balances, total shortfalls
-    and survival flags, each with shape (schedules, paths).
-
-    Results must match the starter engine bit for bit, so keep the order of the arithmetic.
+    Returns ``(ending_balance, total_shortfall, survived)``.
     """
-    shape = (len(schedules), growth.shape[2])
-    balances = np.empty((3, *shape))
-    balances[0] = plan.initial_cash
-    balances[1] = plan.initial_bonds
-    balances[2] = plan.initial_equities
-    total_shortfall = np.zeros(shape)
-    survived = np.ones(shape, dtype=bool)
+    cash = plan.initial_cash
+    bonds = plan.initial_bonds
+    equities = plan.initial_equities
+    total_shortfall = 0.0
+    survived = True
 
-    # Reused every year to avoid reallocating.
-    withdrawal = np.empty(shape)
-    total = np.empty(shape)
-    drift = np.empty((3, *shape))
-
-    for year, rules in enumerate(zip(*schedules, strict=True)):
+    for year, rule in enumerate(schedule):
         # 1. Compute inflation-adjusted spending for this year.
-        inflation = (1.0 + plan.inflation_rate) ** year
-        remaining = np.empty(shape)
-        remaining[:] = [[rule.real_spending * inflation] for rule in rules]
+        spending = rule.real_spending * ((1.0 + plan.inflation_rate) ** year)
 
         # 2. Fund spending in waterfall order: cash -> bonds -> equities.
-        for asset in balances:
-            np.minimum(asset, remaining, out=withdrawal)
-            asset -= withdrawal
-            remaining -= withdrawal
+        from_cash = min(cash, spending)
+        cash -= from_cash
+        remaining = spending - from_cash
 
-        # Any spending still unfunded means all three balances are already exactly zero.
-        unfunded = remaining > 1e-9
-        if unfunded.any():
-            np.add(total_shortfall, remaining, out=total_shortfall, where=unfunded)
-            survived &= ~unfunded
+        from_bonds = min(bonds, remaining)
+        bonds -= from_bonds
+        remaining -= from_bonds
 
-        # 3. Rebalance to target weights if drift exceeds band.
-        np.add(balances[0], balances[1], out=total)
-        total += balances[2]
-        targets = np.array([[[getattr(rule, name)] for rule in rules] for name in _TARGET_FIELDS])
-        # Depleted paths give 0/0 = NaN, which never exceeds the band, so they stay at zero.
-        with np.errstate(invalid="ignore"):
-            np.divide(balances, total, out=drift)
-        drift -= targets
-        np.abs(drift, out=drift)
-        rebalance = (drift > plan.rebalance_band).any(axis=0)
-        for asset, target in zip(balances, targets, strict=True):
-            np.multiply(total, target, out=asset, where=rebalance)
+        from_equities = min(equities, remaining)
+        equities -= from_equities
+        remaining -= from_equities
 
-        # 4. Apply annual market returns net of the expense ratio.
-        balances *= growth[year][:, np.newaxis, :]
+        if remaining > 1e-9:
+            total_shortfall += remaining
+            survived = False
+            cash = 0.0
+            bonds = 0.0
+            equities = 0.0
 
-    return balances[0] + balances[1] + balances[2], total_shortfall, survived
+        # 3. Rebalance to target weights if solvent and drift exceeds band.
+        total = cash + bonds + equities
+        if total > 0.0:
+            cash_drift = abs((cash / total) - rule.target_cash)
+            bond_drift = abs((bonds / total) - rule.target_bond)
+            equity_drift = abs((equities / total) - rule.target_equity)
+            if max(cash_drift, bond_drift, equity_drift) > plan.rebalance_band:
+                cash = total * rule.target_cash
+                bonds = total * rule.target_bond
+                equities = total * rule.target_equity
 
+        # 4. Apply annual market returns and fund expense ratio.
+        r_cash, r_bond, r_equity = path[year]
+        cash = max(0.0, cash * (1.0 + r_cash))
+        bonds = max(0.0, bonds * (1.0 + r_bond - plan.expense_ratio))
+        equities = max(0.0, equities * (1.0 + r_equity - plan.expense_ratio))
 
-def _annual_growth(plan: HouseholdPlan, return_paths: ReturnPaths) -> np.ndarray:
-    """Convert (paths, years, assets) returns to (years, assets, paths) growth factors."""
-    growth = 1.0 + return_paths.transpose(1, 2, 0)
-    growth[:, 1:] -= plan.expense_ratio
-    # Balances are never negative, so flooring growth at zero floors balances at zero.
-    return np.maximum(growth, 0.0, order="C")
-
-
-def evaluate_plans(
-    plan: HouseholdPlan,
-    return_paths: ReturnPaths,
-    options: Sequence[WhatIfOption | None],
-) -> list[PlanMetrics]:
-    """Evaluate the plan once per option across all return paths (``None`` = base plan)."""
-    num_scenarios = len(return_paths)
-    if num_scenarios == 0:
-        raise ValueError("return_paths must not be empty")
-    growth = _annual_growth(plan, return_paths)
-    schedules = [build_schedule(plan, option) for option in options]
-    batch_size = max(1, _BATCH_CELLS // num_scenarios)
-
-    metrics: list[PlanMetrics] = []
-    for start in range(0, len(schedules), batch_size):
-        endings, shortfalls, survived = _simulate(
-            plan, schedules[start : start + batch_size], growth
-        )
-        medians, p10s = np.percentile(endings, (50, 10), axis=1)
-        for i in range(len(endings)):
-            success_rate = int(np.count_nonzero(survived[i])) / num_scenarios
-            metrics.append(
-                PlanMetrics(
-                    success_rate=success_rate,
-                    meets_target=success_rate >= plan.success_threshold,
-                    median_ending_balance=float(medians[i]),
-                    p10_ending_balance=float(p10s[i]),
-                    # Built-in sum, because np.sum rounds differently from the starter engine.
-                    mean_shortfall=sum(shortfalls[i].tolist()) / num_scenarios,
-                )
-            )
-    return metrics
+    ending_balance = cash + bonds + equities
+    return ending_balance, total_shortfall, survived
 
 
 def evaluate_plan(
     plan: HouseholdPlan,
-    return_paths: ReturnPaths,
+    return_paths: list[ReturnPath],
     option: WhatIfOption | None = None,
 ) -> PlanMetrics:
     """Evaluate a household plan (with an optional what-if adjustment) across all return paths."""
-    return evaluate_plans(plan, return_paths, [option])[0]
+    if not return_paths:
+        raise ValueError("return_paths must not be empty")
+    schedule = build_schedule(plan, option)
+    ending_balances: list[float] = []
+    shortfalls: list[float] = []
+    survived_count = 0
+
+    for path in return_paths:
+        ending, shortfall, survived = simulate_path(plan, schedule, path)
+        ending_balances.append(ending)
+        shortfalls.append(shortfall)
+        if survived:
+            survived_count += 1
+
+    num_scenarios = len(return_paths)
+    success_rate = survived_count / num_scenarios
+    balances_arr = np.asarray(ending_balances, dtype=np.float64)
+
+    return PlanMetrics(
+        success_rate=success_rate,
+        meets_target=success_rate >= plan.success_threshold,
+        median_ending_balance=float(np.percentile(balances_arr, 50)),
+        p10_ending_balance=float(np.percentile(balances_arr, 10)),
+        mean_shortfall=float(sum(shortfalls) / num_scenarios),
+    )
