@@ -3,7 +3,6 @@ from __future__ import annotations
 import numpy as np
 
 from app.models import HouseholdPlan, PlanMetrics, WhatIfOption, YearRule
-from app.scenarios import ReturnPath
 
 
 def build_schedule(plan: HouseholdPlan, option: WhatIfOption | None = None) -> list[YearRule]:
@@ -56,82 +55,18 @@ def build_schedule(plan: HouseholdPlan, option: WhatIfOption | None = None) -> l
     return rules
 
 
-def simulate_path(
-    plan: HouseholdPlan,
-    schedule: list[YearRule],
-    path: ReturnPath,
-) -> tuple[float, float, bool]:
-    """Simulate one return path over the full horizon.
-
-    Returns ``(ending_balance, total_shortfall, survived)``.
-    """
-    cash = plan.initial_cash
-    bonds = plan.initial_bonds
-    equities = plan.initial_equities
-    total_shortfall = 0.0
-    survived = True
-
-    for year, rule in enumerate(schedule):
-        # 1. Compute inflation-adjusted spending for this year.
-        spending = rule.real_spending * ((1.0 + plan.inflation_rate) ** year)
-
-        # 2. Fund spending in waterfall order: cash -> bonds -> equities.
-        from_cash = min(cash, spending)
-        cash -= from_cash
-        remaining = spending - from_cash
-
-        from_bonds = min(bonds, remaining)
-        bonds -= from_bonds
-        remaining -= from_bonds
-
-        from_equities = min(equities, remaining)
-        equities -= from_equities
-        remaining -= from_equities
-
-        if remaining > 1e-9:
-            total_shortfall += remaining
-            survived = False
-            cash = 0.0
-            bonds = 0.0
-            equities = 0.0
-
-        # 3. Rebalance to target weights if solvent and drift exceeds band.
-        total = cash + bonds + equities
-        if total > 0.0:
-            cash_drift = abs((cash / total) - rule.target_cash)
-            bond_drift = abs((bonds / total) - rule.target_bond)
-            equity_drift = abs((equities / total) - rule.target_equity)
-            if max(cash_drift, bond_drift, equity_drift) > plan.rebalance_band:
-                cash = total * rule.target_cash
-                bonds = total * rule.target_bond
-                equities = total * rule.target_equity
-
-        # 4. Apply annual market returns and fund expense ratio.
-        r_cash, r_bond, r_equity = path[year]
-        cash = max(0.0, cash * (1.0 + r_cash))
-        bonds = max(0.0, bonds * (1.0 + r_bond - plan.expense_ratio))
-        equities = max(0.0, equities * (1.0 + r_equity - plan.expense_ratio))
-
-    ending_balance = cash + bonds + equities
-    return ending_balance, total_shortfall, survived
-
-
 def evaluate_plan(
     plan: HouseholdPlan,
-    return_paths: list[ReturnPath],
+    return_paths: np.ndarray,
     option: WhatIfOption | None = None,
 ) -> PlanMetrics:
     """Evaluate a household plan (with an optional what-if adjustment) across all return paths."""
-    if not return_paths:
+    if len(return_paths) == 0:
         raise ValueError("return_paths must not be empty")
 
     schedule = build_schedule(plan, option)
 
-    returns = np.asarray(return_paths, dtype=np.float64)
-
-    ending_balances, shortfalls, survived = simulate_all_paths(
-        plan, schedule, returns
-    )
+    ending_balances, shortfalls, survived = simulate_all_paths(plan, schedule, return_paths)
 
     num_scenarios = len(return_paths)
     survived_count = int(np.count_nonzero(survived))
@@ -144,6 +79,7 @@ def evaluate_plan(
         p10_ending_balance=float(np.percentile(ending_balances, 10)),
         mean_shortfall=float(sum(shortfalls.tolist()) / num_scenarios),
     )
+
 
 def simulate_all_paths(
     plan: HouseholdPlan,
