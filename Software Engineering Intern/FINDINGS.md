@@ -56,3 +56,7 @@ uv run python -m benchmarks.bench_api
 ```
 
 The API must be running on port 8000 for the benchmark command. The random-plan and browser checks were run separately and are not all part of the committed test suite.
+
+## AI Assistance
+
+I used AI assistance to help build the benchmark and test scripts. I used those tools to measure performance and check that the changes produced the same results as the original engine. The additional random-plan and browser checks are not all part of the committed test suite.
