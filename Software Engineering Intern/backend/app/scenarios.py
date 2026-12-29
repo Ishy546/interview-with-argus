@@ -20,8 +20,6 @@ ASSET_CORR = np.array(
 )
 ASSET_COV = np.outer(ASSET_STDS, ASSET_STDS) * ASSET_CORR
 
-ReturnPath = list[tuple[float, float, float]]
-
 
 def default_plan() -> HouseholdPlan:
     return HouseholdPlan()
@@ -31,8 +29,11 @@ def generate_return_paths(
     num_scenarios: int = DEFAULT_NUM_SCENARIOS,
     horizon_years: int = 20,
     seed: int = DEFAULT_SEED,
-) -> list[ReturnPath]:
-    """Generate deterministic annual market return paths for (cash, bonds, equities)."""
+) -> np.ndarray:
+    """Generate deterministic annual market returns with shape (paths, years, assets).
+
+    Assets are ordered (cash, bonds, equities).
+    """
     rng = np.random.default_rng(seed)
     draws = rng.multivariate_normal(
         mean=ASSET_MEANS,
@@ -40,11 +41,7 @@ def generate_return_paths(
         size=(num_scenarios, horizon_years),
     )
     # Prevent unphysical returns below -95% in a single calendar year.
-    draws = np.clip(draws, -0.95, None)
-    return [
-        [(float(r[0]), float(r[1]), float(r[2])) for r in scenario]
-        for scenario in draws
-    ]
+    return np.clip(draws, -0.95, None)
 
 
 def default_what_if_options(horizon_years: int = 20) -> list[WhatIfOption]:

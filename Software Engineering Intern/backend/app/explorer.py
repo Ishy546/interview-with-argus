@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
+
 from app.models import (
     ComparisonDelta,
     ExploreResponse,
@@ -11,7 +13,6 @@ from app.models import (
     WhatIfOption,
     WhatIfResult,
 )
-from app.scenarios import ReturnPath
 from app.simulator import evaluate_plan
 
 
@@ -27,7 +28,7 @@ def _compute_delta(candidate: PlanMetrics, base: PlanMetrics) -> ComparisonDelta
 def compare_what_if(
     base_plan: HouseholdPlan,
     option: WhatIfOption,
-    return_paths: list[ReturnPath],
+    return_paths: np.ndarray,
 ) -> tuple[PlanMetrics, WhatIfResult]:
     """Evaluate a single what-if option relative to the household's base plan."""
     base_metrics = evaluate_plan(base_plan, return_paths)
@@ -57,22 +58,27 @@ def rank_results(results: list[WhatIfResult]) -> list[WhatIfResult]:
 def explore_what_ifs(
     base_plan: HouseholdPlan,
     options: list[WhatIfOption],
-    return_paths: list[ReturnPath],
+    return_paths: np.ndarray,
     started_at: float | None = None,
 ) -> ExploreResponse:
     """Evaluate and rank a catalog of what-if adjustments against the base plan."""
     started = started_at if started_at is not None else time.perf_counter()
-    results: list[WhatIfResult] = []
-    base_metrics: PlanMetrics | None = None
-    for option in options:
-        base_metrics, result = compare_what_if(base_plan, option, return_paths)
-        results.append(result)
 
-    if base_metrics is None:
-        base_metrics = evaluate_plan(base_plan, return_paths)
+    base_metrics = evaluate_plan(base_plan, return_paths)
+    results: list[WhatIfResult] = []
+
+    for option in options:
+        candidate_metrics = evaluate_plan(base_plan, return_paths, option=option)
+        result = WhatIfResult(
+            option=option,
+            metrics=candidate_metrics,
+            delta_vs_base=_compute_delta(candidate_metrics, base_metrics),
+        )
+        results.append(result)
 
     ranked = rank_results(results)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
+
     return ExploreResponse(
         base_metrics=base_metrics,
         results=ranked,
@@ -85,7 +91,7 @@ def explore_what_ifs(
 def preview_what_if(
     base_plan: HouseholdPlan,
     option: WhatIfOption,
-    return_paths: list[ReturnPath],
+    return_paths: np.ndarray,
     started_at: float | None = None,
 ) -> PreviewResponse:
     """Evaluate one what-if option against the base plan."""
