@@ -124,26 +124,93 @@ def evaluate_plan(
     """Evaluate a household plan (with an optional what-if adjustment) across all return paths."""
     if not return_paths:
         raise ValueError("return_paths must not be empty")
-    schedule = build_schedule(plan, option)
-    ending_balances: list[float] = []
-    shortfalls: list[float] = []
-    survived_count = 0
 
-    for path in return_paths:
-        ending, shortfall, survived = simulate_path(plan, schedule, path)
-        ending_balances.append(ending)
-        shortfalls.append(shortfall)
-        if survived:
-            survived_count += 1
+    schedule = build_schedule(plan, option)
+
+    returns = np.asarray(return_paths, dtype=np.float64)
+
+    ending_balances, shortfalls, survived = simulate_all_paths(
+        plan, schedule, returns
+    )
 
     num_scenarios = len(return_paths)
-    success_rate = survived_count / num_scenarios
-    balances_arr = np.asarray(ending_balances, dtype=np.float64)
+    survived_count = int(np.count_nonzero(survived))
+    success_rate = float(survived_count / num_scenarios)
 
     return PlanMetrics(
         success_rate=success_rate,
-        meets_target=success_rate >= plan.success_threshold,
-        median_ending_balance=float(np.percentile(balances_arr, 50)),
-        p10_ending_balance=float(np.percentile(balances_arr, 10)),
-        mean_shortfall=float(sum(shortfalls) / num_scenarios),
+        meets_target=bool(success_rate >= plan.success_threshold),
+        median_ending_balance=float(np.percentile(ending_balances, 50)),
+        p10_ending_balance=float(np.percentile(ending_balances, 10)),
+        mean_shortfall=float(sum(shortfalls.tolist()) / num_scenarios),
     )
+
+def simulate_all_paths(
+    plan: HouseholdPlan,
+    schedule: list[YearRule],
+    returns: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Simulate all return paths simultaneously over the full horizon."""
+
+    num_paths = returns.shape[0]
+
+    cash = np.full(num_paths, plan.initial_cash, dtype=np.float64)
+    bonds = np.full(num_paths, plan.initial_bonds, dtype=np.float64)
+    equities = np.full(num_paths, plan.initial_equities, dtype=np.float64)
+
+    total_shortfall = np.zeros(num_paths, dtype=np.float64)
+    survived = np.ones(num_paths, dtype=bool)
+
+    for year, rule in enumerate(schedule):
+        # 1. Compute inflation-adjusted spending for this year.
+        spending = rule.real_spending * ((1.0 + plan.inflation_rate) ** year)
+
+        # 2. Fund spending in waterfall order: cash -> bonds -> equities.
+        from_cash = np.minimum(cash, spending)
+        cash -= from_cash
+        remaining = spending - from_cash
+
+        from_bonds = np.minimum(bonds, remaining)
+        bonds -= from_bonds
+        remaining -= from_bonds
+
+        from_equities = np.minimum(equities, remaining)
+        equities -= from_equities
+        remaining -= from_equities
+
+        # 3. Track shortfalls and mark failed paths.
+        failed = remaining > 1e-9
+        total_shortfall += np.where(failed, remaining, 0.0)
+        survived &= ~failed
+
+        # 4. Rebalance to target weights if drift exceeds band.
+        total = cash + bonds + equities
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cash_drift = np.abs(cash / total - rule.target_cash)
+            bond_drift = np.abs(bonds / total - rule.target_bond)
+            equity_drift = np.abs(equities / total - rule.target_equity)
+
+        max_drift = np.maximum(
+            np.maximum(cash_drift, bond_drift),
+            equity_drift,
+        )
+
+        needs_rebalance = (total > 0.0) & (max_drift > plan.rebalance_band)
+
+        cash = np.where(needs_rebalance, total * rule.target_cash, cash)
+        bonds = np.where(needs_rebalance, total * rule.target_bond, bonds)
+        equities = np.where(needs_rebalance, total * rule.target_equity, equities)
+
+        # 5. Apply annual market returns and fund expense ratio.
+        r_cash = returns[:, year, 0]
+        r_bond = returns[:, year, 1]
+        r_equity = returns[:, year, 2]
+
+        cash = np.maximum(0.0, cash * (1.0 + r_cash))
+        bonds = np.maximum(0.0, bonds * (1.0 + r_bond - plan.expense_ratio))
+        equities = np.maximum(0.0, equities * (1.0 + r_equity - plan.expense_ratio))
+
+    ending_balance = cash + bonds + equities
+
+    return ending_balance, total_shortfall, survived
